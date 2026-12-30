@@ -303,6 +303,7 @@ function store(k,v){
 const rid=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)),b=>'abcdefghjkmnpqrstuvwxyz23456789'[b%31]).join('');
 let device=load(KEY_DEV,null);
 if(!device){device={id:rid(8),name:/Mobi|Android|iPhone/i.test(navigator.userAgent)?'มือถือ':'คอม'};store(KEY_DEV,device)}
+if(device.name==='คอม'||device.name==='มือถือ'){device.name+='-'+device.id.slice(0,3);store(KEY_DEV,device)}
 let rounds=load(KEY_ROUNDS,null), curId=load(KEY_CUR,null), filter='all', locFilter='', query='', tab='table',
   zone=load(KEY_ZONE,'stock'), sync=load(KEY_SYNC,{type:'off',url:'',room:''}), view=null, last=null;
 const fmtDate=t=>t?new Date(t).toLocaleString('th-TH',{dateStyle:'medium',timeStyle:'short'}):'-';
@@ -387,7 +388,7 @@ const accText=s=>s.acc.toFixed(2)+'%';
 function newRound(name,items,now){
   const r={id:'r'+now.toString(36)+rid(6),createdAt:now,rec:{}};
   const rule=load(KEY_RULE,{base:'available',upPct:100});
-  put(r,'m~name',name);put(r,'m~base',rule.base);put(r,'m~uppct',rule.upPct);
+  put(r,'m~name',name);put(r,'m~by',{id:device.id,name:device.name});put(r,'m~base',rule.base);put(r,'m~uppct',rule.upPct);
   items.forEach((it,order)=>{r.rec['i~'+hash(JSON.stringify([it.barcode,it.sku,it.name]))]={v:{...it,order},t:now}});
   return r;
 }
@@ -510,17 +511,20 @@ function newRoundDialog(){
   const m=modal(`<h2>สร้างรอบนับใหม่</h2>
     <label for="rName">ชื่อรอบ</label>
     <input id="rName" class="full" value="${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}_" placeholder="20261023_Icon Kaset_68">
+    <label for="rDev">ชื่อเครื่องนี้ (จะแสดงว่าใครสร้างรอบ)</label><input id="rDev" class="full" value="${esc(device.name)}" maxlength="30">
     <label for="rFile">อัปโหลดไฟล์จาก Shipnity (.csv .xlsx .xls)</label>
     <input id="rFile" class="full" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls">
     <label for="rPaste">หรือวางตารางที่คัดลอกมา (ต้องมีแถวหัวคอลัมน์)</label>
     <textarea id="rPaste" class="full" rows="6"></textarea>
     <div id="rErr" class="neg"></div>
     <div class="actions"><button type="button" id="rDemo">ลองข้อมูลตัวอย่าง</button><button data-close>ยกเลิก</button><button class="primary" id="rNext">ถัดไป: จับคู่คอลัมน์</button></div>`);
-  m.querySelector('#rDemo').onclick=()=>{closeModal();sampleRound()};
+  const nameDevice=()=>{device.name=$('#rDev').value.trim().slice(0,30)||device.name;store(KEY_DEV,device)};
+  m.querySelector('#rDemo').onclick=()=>{nameDevice();closeModal();sampleRound()};
   m.querySelector('#rNext').onclick=async()=>{
     const name=$('#rName').value.trim(),file=$('#rFile').files[0],paste=$('#rPaste').value;
     const fail=t=>$('#rErr').textContent=t;
     if(!name)return fail('กรุณาตั้งชื่อรอบนับ');
+    nameDevice();
     if(!file&&!paste.trim())return fail('กรุณาเลือกไฟล์หรือวางตาราง');
     try{
       const rows=file?await readFile(file):parseDelimited(paste);
@@ -919,25 +923,39 @@ function showHistory(){
   cloud={};cloudMsg=sync.type==='off'?'แสดงเฉพาะรอบในเครื่องนี้ เปิดซิงก์ใน ⚙ เพื่อเห็นรอบของเครื่องอื่น':'กำลังโหลดรอบจากคลาวด์…';
   renderHistory();loadCloud();
 }
+let peek={};
+function peekCloud(list){
+  list.filter(e=>!e.local&&!(e.id in peek)).forEach(async e=>{
+    peek[e.id]=null;
+    try{peek[e.id]=await cloudPeek(e.id)}catch(x){return}
+    if(!$('#viewHistory').classList.contains('hide')&&!$('.more[open]'))renderHistory();
+  });
+}
+const counters=r=>[...new Set(Object.entries(r.rec).filter(([k,x])=>/^[bs]~/.test(k)&&x.v&&!x.v.del).map(([,x])=>String(x.v.dev||'')))].filter(Boolean);
 async function loadCloud(){
   if(sync.type==='off')return;
-  try{cloud=await cloudRounds()||{};cloudMsg=''}catch(e){cloudMsg='โหลดรอบจากคลาวด์ไม่สำเร็จ แสดงเฉพาะรอบในเครื่องนี้'}
+  try{cloud=await cloudRounds()||{};peek={};cloudMsg=''}catch(e){cloudMsg='โหลดรอบจากคลาวด์ไม่สำเร็จ แสดงเฉพาะรอบในเครื่องนี้'}
   if(!$('#viewHistory').classList.contains('hide'))renderHistory();
 }
 function entries(){
   const mine=rounds.map(r=>{const v=build(r);return{id:r.id,local:r,v,name:v.name,at:r.createdAt,done:!!v.finishedAt}});
+  mine.forEach(e=>{e.by=meta(e.local,'by',null)||cloud[e.id]?.by||null;e.gone=!!cloud[e.id]?.deleted;e.up=!!cloud[e.id]&&!e.gone});
   const have=new Set(mine.map(e=>e.id));
-  const theirs=Object.entries(cloud).filter(([id,x])=>/^[\w-]{1,60}$/.test(id)&&x&&!have.has(id))
-    .map(([id,x])=>({id,name:String(x.name||'ไม่มีชื่อ'),at:+x.createdAt||0,done:!!x.finished}));
+  const theirs=Object.entries(cloud).filter(([id,x])=>/^[\w-]{1,60}$/.test(id)&&x&&!x.deleted&&!have.has(id))
+    .map(([id,x])=>({id,name:String(x.name||'ไม่มีชื่อ'),at:+x.createdAt||0,done:!!x.finished,by:x.by||null,up:true}));
   return mine.concat(theirs).sort((a,b)=>b.at-a.at);
 }
 function entryHtml(e){
   let info=fmtDate(e.at);
   if(e.local&&e.v.items.length){const s=summary(e.v);info+=` · นับแล้ว ${s.all-s.uncounted}/${s.all} · ไม่ตรง ${s.mismatch} · Accuracy ${accText(s)}`}
+  const src=e.local||peek[e.id];
+  if(!e.local&&src){const v=build(src);e.by=e.by||meta(src,'by',null);if(v.items.length){const s=summary(v);info+=` · นับแล้ว ${s.all-s.uncounted}/${s.all} รายการ`}}
+  const who=src?counters(src):[];
+  info+=`<br>สร้างโดย <b>${e.by?.name?esc(e.by.name)+(e.by.id===device.id?' (เครื่องนี้)':''):'ไม่ทราบ (รอบที่สร้างก่อนอัปเดต)'}</b>${who.length?` · เครื่องที่นับ: ${who.map(esc).join(', ')}`:''}`;
   return `<div class="hist" data-id="${esc(e.id)}"><div class="hrow">
-    <div class="hinfo"><b>${esc(e.name)}</b> <span class="tag ${e.local?'here':''}">${e.local?'ในเครื่องนี้':'บนคลาวด์'}</span><div class="muted">${info}</div></div>
+    <div class="hinfo"><b>${esc(e.name)}</b> <span class="tag ${e.local?'here':''}">${e.local?'ในเครื่องนี้':'บนคลาวด์'}</span>${e.local&&e.up?' <span class="tag">บนคลาวด์</span>':''}${e.gone?' <span class="tag">ถูกลบจากคลาวด์</span>':''}<div class="muted">${info}</div></div>
     <button type="button" class="primary" data-a="${e.local?'open':'join'}">${e.local?'เปิด':'เข้าร่วม'}</button>
-    ${e.local?`<details class="more"><summary aria-label="ตัวเลือกเพิ่มเติม">⋯</summary><div><button data-a="rename">เปลี่ยนชื่อ</button><button data-a="csv">Export CSV</button><button data-a="json">Export JSON</button><button class="danger" data-a="del">ลบ</button></div></details>`:''}
+    <details class="more"><summary aria-label="ตัวเลือกเพิ่มเติม">⋯</summary><div>${e.local?'<button data-a="rename">เปลี่ยนชื่อ</button><button data-a="csv">Export CSV</button><button data-a="json">Export JSON</button>':''}<button class="danger" data-a="del">ลบ</button></div></details>
   </div></div>`;
 }
 function renderHistory(){
@@ -957,6 +975,7 @@ function renderHistory(){
   const el=$('#hList');el.innerHTML=html;
   if($('#hMore'))$('#hMore').onclick=()=>{histLimit+=PAGE;renderHistory()};
   if($('#hPurge'))$('#hPurge').onclick=purgeDialog;
+  peekCloud(shown);
   el.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>act(b.dataset.a,all.find(e=>e.id===b.closest('[data-id]').dataset.id)));
 }
 function act(a,e){
@@ -968,10 +987,24 @@ function act(a,e){
     const m=modal(`<h2>เปลี่ยนชื่อรอบ</h2><input id="nName" class="full" value="${esc(e.name)}"><div class="actions"><button data-close>ยกเลิก</button><button class="primary" id="nOk">บันทึก</button></div>`);
     m.querySelector('#nOk').onclick=()=>{const n=$('#nName').value.trim();if(!n)return;put(e.local,'m~name',n);save();closeModal();renderHistory()};
   }
-  if(a==='del'){
-    const m=modal(`<h2>ลบรอบ “${esc(e.name)}”?</h2><p>ลบออกจากเครื่องนี้ถาวร ข้อมูลบนคลาวด์ (ถ้ามี) ไม่ถูกลบ</p><div class="actions"><button data-close>ยกเลิก</button><button class="danger" id="xOk">ลบ</button></div>`);
-    m.querySelector('#xOk').onclick=()=>{removeLocal([e.id]);closeModal();renderHistory()};
-  }
+  if(a==='del')deleteDialog(e);
+}
+function deleteDialog(e){
+  const on=e.up&&sync.type!=='off',both=on&&e.local;
+  const m=modal(`<h2>ลบรอบ “${esc(e.name)}”?</h2>
+    <p>สร้างเมื่อ ${fmtDate(e.at)} โดย <b>${esc(e.by?.name||'ไม่ทราบ')}</b></p>
+    ${both?'<label><input type="checkbox" id="xCloud"> ลบบนคลาวด์ด้วย (ทุกเครื่องจะไม่เห็นรอบนี้ในคลาวด์อีก)</label>':''}
+    <p class="neg">${on&&!e.local?'ลบจากคลาวด์ถาวร ทุกเครื่องจะเข้าร่วมรอบนี้ไม่ได้อีก':'ลบออกจากเครื่องนี้ถาวร'}</p>
+    <div id="xErr" class="neg"></div>
+    <div class="actions"><button data-close>ยกเลิก</button><button class="danger" id="xOk">ลบ</button></div>`);
+  m.querySelector('#xOk').onclick=async()=>{
+    const fromCloud=on&&(!e.local||$('#xCloud').checked),btn=$('#xOk');
+    btn.disabled=true;
+    if(fromCloud)try{await cloudDelete(e.id);cloud[e.id]={deleted:true}}
+    catch(x){btn.disabled=false;$('#xErr').textContent='ลบบนคลาวด์ไม่สำเร็จ: '+x.message;return}
+    if(e.local)removeLocal([e.id]);
+    closeModal();renderHistory();toast(`ลบรอบ “${e.name}” แล้ว`);
+  };
 }
 function removeLocal(ids){
   rounds=rounds.filter(r=>!ids.includes(r.id));
@@ -1091,9 +1124,11 @@ function schedulePush(){
     const r=cur(),mine=session;if(!r)return;
     const body=pending(r);if(!Object.keys(body).length)return;
     try{
+      const mark=await fetch(fbUrl('index/'+r.id));if(!mark.ok)throw new Error(mark.status);
+      if((await mark.json())?.deleted){if(mine===session){synced=false;status(GONE)}return}
       const res=await fetch(fbUrl('rounds/'+r.id),{method:'PATCH',body:JSON.stringify(body)});
       if(!res.ok)throw new Error(res.status);
-      await fetch(fbUrl('index/'+r.id),{method:'PUT',body:JSON.stringify({name:meta(r,'name',''),createdAt:r.createdAt,finished:!!meta(r,'finished',null)})});
+      await fetch(fbUrl('index/'+r.id),{method:'PUT',body:JSON.stringify({name:meta(r,'name',''),createdAt:r.createdAt,finished:!!meta(r,'finished',null),by:meta(r,'by',null)})});
       if(mine===session){for(const k in body)remote[k]=Math.max(remote[k]||0,body[k].t);status('☁ ซิงก์แล้ว '+fmtTime(Date.now()))}
     }catch(e){status('ส่งข้อมูลไม่สำเร็จ จะลองใหม่');if(mine===session)timer=setTimeout(schedulePush,5000)}
   },250);
@@ -1106,13 +1141,31 @@ async function gasSync(){
   const r=cur();if(!r||busy||sync.type!=='gas')return;
   busy=true;const mine=session,body=pending(r);
   try{
-    const data=await gasCall({action:'sync',round:r.id,name:meta(r,'name',''),createdAt:r.createdAt,finished:!!meta(r,'finished',null),version:gasVer,records:body});
+    const data=await gasCall({action:'sync',round:r.id,name:meta(r,'name',''),createdAt:r.createdAt,finished:!!meta(r,'finished',null),by:meta(r,'by',null),version:gasVer,records:body});
     if(mine!==session)return;
+    if(data.deleted){clearInterval(timer);synced=false;return status(GONE)}
     for(const k in body)remote[k]=body[k].t;
     if(data.records)applyRemote(r.id,data.records);
     gasVer=data.version;synced=true;status('☁ ซิงก์แล้ว '+fmtTime(Date.now()));
   }catch(e){if(mine===session)status('ซิงก์ไม่สำเร็จ ยอดเก็บไว้ในเครื่อง')}
   finally{if(mine===session){busy=false;if(cur()===r&&synced&&Object.keys(pending(r)).length)setTimeout(gasSync,300)}}
+}
+const GONE='รอบนี้ถูกลบจากคลาวด์แล้ว ยอดอยู่ในเครื่องนี้เท่านั้น';
+async function cloudDelete(id){
+  if(sync.type==='gas'){
+    const d=await gasCall({action:'delete',round:id});
+    if(!d.deleted)throw new Error('สคริปต์ Apps Script เป็นรุ่นเก่า ให้วางโค้ดใหม่จากหน้า “ตั้งค่าซิงก์” แล้ว Deploy เวอร์ชันใหม่');
+    return;
+  }
+  // ทำเครื่องหมายก่อน เพื่อไม่ให้เครื่องอื่นส่งรอบนี้กลับขึ้นมา
+  for(const[path,opt]of[['index/'+id,{method:'PUT',body:JSON.stringify({deleted:true,at:Date.now()})}],['rounds/'+id,{method:'DELETE'}]]){
+    const res=await fetch(fbUrl(path),opt);if(!res.ok)throw new Error('HTTP '+res.status);
+  }
+}
+async function cloudPeek(id){
+  const raw=sync.type==='gas'?(await gasCall({action:'sync',round:id,version:null,records:{}})).records
+    :await(await fetch(fbUrl('rounds/'+id))).json();
+  const r={id,createdAt:0,rec:{}};mergeRec(r.rec,raw||{});return r;
 }
 async function cloudRounds(){
   if(sync.type==='gas')return(await gasCall({action:'list'})).rounds;
@@ -1128,6 +1181,15 @@ const GAS_CODE=`function doPost(e) {
     if (q.action === 'list') return out({rounds: read('cc_' + q.room + '_index', {})});
     if (!/^[\\w-]{1,60}$/.test(q.round)) return out({error: 'round'});
     var file = 'cc_' + q.room + '_' + q.round;
+    var list = read('cc_' + q.room + '_index', {});
+    if (q.action === 'delete') {
+      list[q.round] = {deleted: true};
+      write('cc_' + q.room + '_index', list);
+      var old = DriveApp.getFilesByName(file + '.json');
+      if (old.hasNext()) old.next().setTrashed(true);
+      return out({deleted: true});
+    }
+    if (list[q.round] && list[q.round].deleted) return out({deleted: true});
     var db = read(file, {version: 0, records: {}});
     var changed = false;
     Object.keys(q.records || {}).forEach(function (k) {
@@ -1138,7 +1200,7 @@ const GAS_CODE=`function doPost(e) {
       db.version++;
       write(file, db);
       var index = read('cc_' + q.room + '_index', {});
-      index[q.round] = {name: q.name, createdAt: q.createdAt, finished: q.finished};
+      index[q.round] = {name: q.name, createdAt: q.createdAt, finished: q.finished, by: q.by};
       write('cc_' + q.room + '_index', index);
     }
     return out(q.version === db.version ? {version: db.version} : {version: db.version, records: db.records});
